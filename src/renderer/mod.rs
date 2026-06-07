@@ -5,7 +5,7 @@ use std::mem::ManuallyDrop;
 use tracing::{debug, info};
 use windows::{
     Win32::{
-        Foundation::{BOOL, HANDLE, HWND, POINT, RECT},
+        Foundation::{HANDLE, HWND, POINT, RECT},
         Graphics::{
             Direct2D::{
                 Common::{
@@ -505,7 +505,7 @@ impl Renderer {
             WaitForSingleObjectEx(
                 self.frame_latency_waitable,
                 FRAME_WAIT_TIMEOUT_MS,
-                BOOL::from(false),
+                false,
             );
 
             self.current_frame_dirty.set(DirtyRegion::Empty);
