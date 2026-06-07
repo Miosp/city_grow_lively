@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use tracing::{debug, info};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND, POINT, RECT},
         Graphics::{
             Direct2D::{
                 Common::{
@@ -25,8 +25,9 @@ use windows::{
                 D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
             },
             Direct3D11::{
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_SDK_VERSION,
-                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+                D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
+                D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+                ID3D11Texture2D,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -43,19 +44,99 @@ use windows::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
-                DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
                 IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+                IDXGISwapChain2,
             },
         },
+        System::Threading::WaitForSingleObjectEx,
     },
-    core::{Interface, w},
+    core::{HRESULT, Interface, w},
 };
 use windows_numerics::Vector2;
 
 use crate::renderer::draw_operation::DrawOperation;
 
 pub mod draw_operation;
+
+/// Number of buffers in the composition swap chain.
+/// With the flip model, the back buffer content recurs every SWAP_BUFFER_COUNT presents,
+/// which is why dirty-region tracking keeps one pending region per buffer.
+const SWAP_BUFFER_COUNT: usize = 2;
+
+/// The region of the render target that changed during a frame.
+///
+/// Used to copy and present only what actually changed instead of the whole screen.
+/// Coordinates are in pixels and may extend slightly past primitive edges to cover stroke width.
+#[derive(Clone, Copy)]
+enum DirtyRegion {
+    Empty,
+    Full,
+    Rect { l: f32, t: f32, r: f32, b: f32 },
+}
+
+impl DirtyRegion {
+    fn union(self, other: DirtyRegion) -> DirtyRegion {
+        use DirtyRegion::*;
+        match (self, other) {
+            (Full, _) | (_, Full) => Full,
+            (Empty, x) | (x, Empty) => x,
+            (Rect { l, t, r, b }, Rect { l: l2, t: t2, r: r2, b: b2 }) => Rect {
+                l: l.min(l2),
+                t: t.min(t2),
+                r: r.max(r2),
+                b: b.max(b2),
+            },
+        }
+    }
+}
+
+/// Bounding region a single draw operation touches, padded for stroke width.
+fn op_dirty_region(op: &DrawOperation) -> DirtyRegion {
+    let bounds = |l: f32, t: f32, r: f32, b: f32, thickness: f32| {
+        let margin = thickness * 0.5 + 1.0;
+        DirtyRegion::Rect {
+            l: l.min(r) - margin,
+            t: t.min(b) - margin,
+            r: l.max(r) + margin,
+            b: t.max(b) + margin,
+        }
+    };
+    match op {
+        DrawOperation::Line {
+            start,
+            end,
+            thickness,
+            ..
+        } => bounds(start.X, start.Y, end.X, end.Y, *thickness),
+        DrawOperation::Rect {
+            rect, thickness, ..
+        } => bounds(rect.left, rect.top, rect.right, rect.bottom, *thickness),
+        DrawOperation::FilledRect { rect, .. } => {
+            bounds(rect.left, rect.top, rect.right, rect.bottom, 0.0)
+        }
+        DrawOperation::Polyline {
+            points, thickness, ..
+        } => {
+            if points.is_empty() {
+                return DirtyRegion::Empty;
+            }
+            let mut l = points[0].X;
+            let mut t = points[0].Y;
+            let mut r = points[0].X;
+            let mut b = points[0].Y;
+            for p in points {
+                l = l.min(p.X);
+                t = t.min(p.Y);
+                r = r.max(p.X);
+                b = b.max(p.Y);
+            }
+            bounds(l, t, r, b, *thickness)
+        }
+    }
+}
 
 /// Low-level rendering backend using Direct2D + DirectComposition
 #[allow(dead_code)]
@@ -93,6 +174,15 @@ pub struct Renderer {
 
     // Rendering configuration
     sync_interval: u32, // 0 = no vsync, 1 = vsync enabled
+
+    // Frame-latency waitable object (limits queued frames to reduce latency and GPU power)
+    frame_latency_waitable: HANDLE,
+
+    // Dirty-region tracking for partial copy + present (avoids full-screen copy every frame)
+    dirty_rect_enabled: bool,
+    current_frame_dirty: Cell<DirtyRegion>,
+    pending_dirty: RefCell<[DirtyRegion; SWAP_BUFFER_COUNT]>,
+    write_index: Cell<usize>,
 
     // Metadata
     width: u32,
@@ -160,7 +250,14 @@ impl Renderer {
     /// * `width` - Initial width
     /// * `height` - Initial height
     /// * `enable_vsync` - Enable vsync (true = lock to display refresh rate, false = unlocked)
-    pub fn new(hwnd: HWND, width: u32, height: u32, enable_vsync: bool) -> Result<Self> {
+    /// * `dirty_rect_enabled` - Copy/present only the changed region each frame instead of the whole screen
+    pub fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        enable_vsync: bool,
+        dirty_rect_enabled: bool,
+    ) -> Result<Self> {
         unsafe {
             // Step 1: Select best adapter for wallpaper use
             let adapter = Self::select_adapter()?;
@@ -253,15 +350,27 @@ impl Renderer {
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
+                // Sequential (not discard) so the back buffer retains prior content, which is
+                // required for correct partial updates via dirty rectangles.
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             };
 
             let swap_chain: IDXGISwapChain1 = factory
                 .CreateSwapChainForComposition(&dxgi_device, &swap_chain_desc, None)
                 .context("Failed to create composition swap chain")?;
+
+            // Limit queued frames to one. Combined with waiting on the latency object before each
+            // frame, this caps render-ahead, lowering latency and avoiding wasted GPU work.
+            let swap_chain2: IDXGISwapChain2 = swap_chain
+                .cast()
+                .context("Failed to cast swap chain to IDXGISwapChain2")?;
+            swap_chain2
+                .SetMaximumFrameLatency(1)
+                .context("Failed to set maximum frame latency")?;
+            let frame_latency_waitable = swap_chain2.GetFrameLatencyWaitableObject();
 
             // Step 9: Create Direct2D bitmap from swap chain buffer
             let dxgi_surface: IDXGISurface = swap_chain
@@ -360,6 +469,12 @@ impl Renderer {
                 brush_cache: RefCell::new(HashMap::new()),
                 flat_cap_stroke_style,
                 sync_interval,
+                frame_latency_waitable,
+                dirty_rect_enabled,
+                current_frame_dirty: Cell::new(DirtyRegion::Empty),
+                // Both buffers start stale: force a full copy until each has been primed.
+                pending_dirty: RefCell::new([DirtyRegion::Full; SWAP_BUFFER_COUNT]),
+                write_index: Cell::new(0),
                 width,
                 height,
             })
@@ -383,7 +498,18 @@ impl Renderer {
 
     /// Begin a rendering frame
     pub fn begin_draw(&self) {
+        // Block until the swap chain is ready for a new frame. This paces frame production to the
+        // present pipeline (max latency 1), so we never render frames the compositor will discard.
+        const FRAME_WAIT_TIMEOUT_MS: u32 = 1000;
         unsafe {
+            WaitForSingleObjectEx(
+                self.frame_latency_waitable,
+                FRAME_WAIT_TIMEOUT_MS,
+                false,
+            );
+
+            self.current_frame_dirty.set(DirtyRegion::Empty);
+
             self.d2d_context.BeginDraw();
             // Disable antialiasing for pixel-perfect rendering
             self.d2d_context
@@ -394,8 +520,26 @@ impl Renderer {
         }
     }
 
+    /// Expand the current frame's dirty region by a pixel rectangle.
+    fn mark_dirty(&self, region: DirtyRegion) {
+        self.current_frame_dirty
+            .set(self.current_frame_dirty.get().union(region));
+    }
+
+    /// Expand the current frame's dirty region to cover a stroked/filled primitive.
+    fn mark_dirty_bounds(&self, l: f32, t: f32, r: f32, b: f32, thickness: f32) {
+        let margin = thickness * 0.5 + 1.0;
+        self.mark_dirty(DirtyRegion::Rect {
+            l: l.min(r) - margin,
+            t: t.min(b) - margin,
+            r: l.max(r) + margin,
+            b: t.max(b) + margin,
+        });
+    }
+
     /// Clear the render target with a color
     pub fn clear(&self, color: D2D1_COLOR_F) {
+        self.mark_dirty(DirtyRegion::Full);
         unsafe {
             self.d2d_context.Clear(Some(&color));
         }
@@ -504,6 +648,84 @@ impl Renderer {
         self.intermediate_texture = None;
     }
 
+    /// Copy the whole intermediate bitmap to the swap chain back buffer.
+    fn copy_full(&self) {
+        unsafe {
+            self.d3d_context.CopyResource(
+                &self.swap_chain_texture,
+                self.intermediate_texture.as_ref().unwrap(),
+            );
+        }
+    }
+
+    /// Clamp a dirty region to the render target and convert to an integer rectangle.
+    /// Returns None when the whole buffer should be refreshed (full region, empty, or degenerate).
+    fn clamp_region(&self, region: DirtyRegion) -> Option<RECT> {
+        let DirtyRegion::Rect { l, t, r, b } = region else {
+            return None;
+        };
+        let left = l.max(0.0).floor() as i32;
+        let top = t.max(0.0).floor() as i32;
+        let right = r.min(self.width as f32).ceil() as i32;
+        let bottom = b.min(self.height as f32).ceil() as i32;
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    /// Present the whole frame to screen.
+    fn present_full(&self) -> Result<()> {
+        let present_hr = unsafe { self.swap_chain.Present(self.sync_interval, DXGI_PRESENT(0)) };
+        self.finish_present(present_hr)
+    }
+
+    /// Present only the given changed rectangles to screen.
+    fn present_dirty(&self, rects: &[RECT]) -> Result<()> {
+        let params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: rects.len() as u32,
+            pDirtyRects: rects.as_ptr() as *mut RECT,
+            pScrollRect: std::ptr::null_mut(),
+            pScrollOffset: std::ptr::null_mut::<POINT>(),
+        };
+        let present_hr =
+            unsafe { self.swap_chain.Present1(self.sync_interval, DXGI_PRESENT(0), &params) };
+        self.finish_present(present_hr)
+    }
+
+    /// Handle present result (device-loss errors) and commit the composition.
+    fn finish_present(&self, present_hr: HRESULT) -> Result<()> {
+        if present_hr.is_err() {
+            if present_hr == DXGI_ERROR_DEVICE_REMOVED {
+                let device_removed_reason = unsafe { self.d3d_device.GetDeviceRemovedReason() };
+                anyhow::bail!(
+                    "GPU device removed during Present (DXGI_ERROR_DEVICE_REMOVED). \
+                     Reason: {:?}. This typically indicates a GPU driver crash or hardware issue.",
+                    device_removed_reason
+                );
+            } else if present_hr == DXGI_ERROR_DEVICE_RESET {
+                anyhow::bail!(
+                    "GPU device reset during Present (DXGI_ERROR_DEVICE_RESET). \
+                     Device needs to be recreated."
+                );
+            } else {
+                present_hr.ok().context("Present failed")?;
+            }
+        }
+
+        unsafe {
+            self.composition_device
+                .Commit()
+                .context("DirectComposition Commit failed")?;
+        }
+        Ok(())
+    }
+
     /// End a rendering frame and present to screen
     pub fn end_draw(&self) -> Result<()> {
         // Finish drawing to intermediate bitmap
@@ -513,51 +735,67 @@ impl Renderer {
                 .context("Direct2D EndDraw failed")?;
         }
 
-        if self.is_incremental() {
-            // Use Direct3D GPU copy instead of D2D DrawBitmap for 2-5x better performance
-            // This bypasses the entire D2D rendering pipeline (no shader, no command buffer overhead)
-            unsafe {
-                // Flush D2D commands to ensure all rendering is complete before D3D11 operation
-                let _ = self.d2d_context.Flush(None, None);
-
-                // Direct GPU memory copy (pure memcpy on GPU, bypasses D2D entirely)
-                self.d3d_context.CopyResource(
-                    &self.swap_chain_texture,
-                    self.intermediate_texture.as_ref().unwrap(),
-                );
-            }
+        // Direct-to-swap-chain rendering: nothing to copy, present the whole frame.
+        if !self.is_incremental() {
+            return self.present_full();
         }
 
+        // Flush D2D commands to ensure all rendering is complete before the D3D11 copy.
         unsafe {
-            // Present to screen with configured vsync setting
-            let present_hr = self.swap_chain.Present(self.sync_interval, DXGI_PRESENT(0));
-
-            // Check for device loss errors
-            if present_hr.is_err() {
-                if present_hr == DXGI_ERROR_DEVICE_REMOVED {
-                    // Get the reason for device removal
-                    let device_removed_reason = self.d3d_device.GetDeviceRemovedReason();
-                    anyhow::bail!(
-                        "GPU device removed during Present (DXGI_ERROR_DEVICE_REMOVED). \
-                         Reason: {:?}. This typically indicates a GPU driver crash or hardware issue.",
-                        device_removed_reason
-                    );
-                } else if present_hr == DXGI_ERROR_DEVICE_RESET {
-                    anyhow::bail!(
-                        "GPU device reset during Present (DXGI_ERROR_DEVICE_RESET). \
-                         Device needs to be recreated."
-                    );
-                } else {
-                    present_hr.ok().context("Present failed")?;
-                }
-            }
-
-            self.composition_device
-                .Commit()
-                .context("DirectComposition Commit failed")?;
+            let _ = self.d2d_context.Flush(None, None);
         }
 
-        Ok(())
+        let current = self.current_frame_dirty.get();
+
+        // Escape hatch: copy and present the whole frame (use if partial updates show artifacts).
+        if !self.dirty_rect_enabled {
+            self.copy_full();
+            return self.present_full();
+        }
+
+        // This frame's changes make every buffer stale. Refresh the back buffer we are about to
+        // present (write_index) by the full region it has accumulated, then mark it up to date.
+        let idx = self.write_index.get();
+        let region = {
+            let mut pending = self.pending_dirty.borrow_mut();
+            for slot in pending.iter_mut() {
+                *slot = slot.union(current);
+            }
+            let region = pending[idx];
+            pending[idx] = DirtyRegion::Empty;
+            region
+        };
+        self.write_index.set((idx + 1) % SWAP_BUFFER_COUNT);
+
+        match self.clamp_region(region) {
+            None => {
+                self.copy_full();
+                self.present_full()
+            }
+            Some(rect) => {
+                unsafe {
+                    let src_box = D3D11_BOX {
+                        left: rect.left as u32,
+                        top: rect.top as u32,
+                        front: 0,
+                        right: rect.right as u32,
+                        bottom: rect.bottom as u32,
+                        back: 1,
+                    };
+                    self.d3d_context.CopySubresourceRegion(
+                        &self.swap_chain_texture,
+                        0,
+                        rect.left as u32,
+                        rect.top as u32,
+                        0,
+                        self.intermediate_texture.as_ref().unwrap(),
+                        0,
+                        Some(&src_box as *const D3D11_BOX),
+                    );
+                }
+                self.present_dirty(&[rect])
+            }
+        }
     }
 
     /// Create a command list from operations (for caching/replay)
@@ -627,6 +865,7 @@ impl Renderer {
         color: &D2D1_COLOR_F,
         thickness: f32,
     ) -> Result<()> {
+        self.mark_dirty_bounds(start.X, start.Y, end.X, end.Y, thickness);
         let brush = self.get_solid_brush(color)?;
         unsafe {
             self.d2d_context
@@ -636,6 +875,7 @@ impl Renderer {
     }
 
     pub fn draw_rect(&self, rect: &D2D_RECT_F, color: &D2D1_COLOR_F, thickness: f32) -> Result<()> {
+        self.mark_dirty_bounds(rect.left, rect.top, rect.right, rect.bottom, thickness);
         let brush = self.get_solid_brush(color)?;
         unsafe {
             self.d2d_context
@@ -645,6 +885,7 @@ impl Renderer {
     }
 
     pub fn draw_filled_rect(&self, rect: &D2D_RECT_F, color: &D2D1_COLOR_F) -> Result<()> {
+        self.mark_dirty_bounds(rect.left, rect.top, rect.right, rect.bottom, 0.0);
         let brush = self.get_solid_brush(color)?;
         unsafe {
             self.d2d_context.FillRectangle(rect, &brush);
@@ -658,6 +899,11 @@ impl Renderer {
         color: &D2D1_COLOR_F,
         thickness: f32,
     ) -> Result<()> {
+        self.mark_dirty(op_dirty_region(&DrawOperation::Polyline {
+            points: points.to_vec(),
+            color: *color,
+            thickness,
+        }));
         let brush = self.get_solid_brush(color)?;
 
         // Create path geometry for the polyline
@@ -701,6 +947,10 @@ impl Renderer {
     pub fn draw_batch(&self, operations: &[DrawOperation]) -> Result<()> {
         if operations.is_empty() {
             return Ok(());
+        }
+
+        for op in operations {
+            self.mark_dirty(op_dirty_region(op));
         }
 
         // Group operations by color and type to minimize brush switches

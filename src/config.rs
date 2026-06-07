@@ -17,6 +17,14 @@ pub struct AppConfig {
     pub default_width: u32,
     pub default_height: u32,
     pub log_level: LogLevel,
+    /// Copy and present only the changed region each frame instead of the whole screen.
+    /// Set to false if partial updates produce visual artifacts on your hardware.
+    #[serde(default = "default_true")]
+    pub dirty_rect_optimization: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -26,6 +34,7 @@ impl Default for AppConfig {
             default_width: 1920,
             default_height: 1080,
             log_level: LogLevel::Info,
+            dirty_rect_optimization: true,
         }
     }
 }

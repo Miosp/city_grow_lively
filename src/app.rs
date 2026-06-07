@@ -13,12 +13,14 @@ pub struct App<S: Scene> {
     frame_count: u32,
     timer_active: bool,
     window_shown: bool,
+    timer_interval_ms: u32,
+    dirty_rect_optimization: bool,
 }
 
 const TIMER_ID: usize = 1;
 
 impl<S: Scene> App<S> {
-    pub fn new(scene: S) -> Self {
+    pub fn new(scene: S, framerate: u32, dirty_rect_optimization: bool) -> Self {
         Self {
             renderer: None,
             scene,
@@ -26,6 +28,8 @@ impl<S: Scene> App<S> {
             frame_count: 0,
             timer_active: true,
             window_shown: false,
+            timer_interval_ms: if framerate == 0 { u32::MAX } else { 1000 / framerate },
+            dirty_rect_optimization,
         }
     }
 
@@ -34,7 +38,7 @@ impl<S: Scene> App<S> {
             return true;
         }
 
-        match Renderer::new(hwnd, width, height, true) {
+        match Renderer::new(hwnd, width, height, true, self.dirty_rect_optimization) {
             // Enable vsync for smooth wallpaper rendering
             Ok(renderer) => {
                 debug!(
@@ -133,7 +137,7 @@ impl<S: Scene> WindowHandler for App<S> {
         // If scene started animating again but timer was stopped, restart it
         if !self.timer_active && self.scene.is_animating() {
             unsafe {
-                SetTimer(Some(hwnd), TIMER_ID, 16, None);
+                SetTimer(Some(hwnd), TIMER_ID, self.timer_interval_ms, None);
             }
             self.timer_active = true;
             debug!("Animation resumed, timer restarted");
