@@ -84,7 +84,11 @@ fn main() -> Result<()> {
         config.app.default_height,
         config.scene,
     ); // Initial size, will be updated on first resize
-    let app = App::new(scene);
+    let app = App::new(
+        scene,
+        config.app.framerate,
+        config.app.dirty_rect_optimization,
+    );
     let _window = Window::create(
         WindowConfigBuilder::default()
             .title("City Grow".to_string())
