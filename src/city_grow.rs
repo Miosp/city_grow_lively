@@ -316,6 +316,10 @@ impl Branch {
             own_fields: {
                 let mut fields = new_branch.own_fields;
                 fields.push(next_move);
+                let max = (config.max_steps_back as usize).max(1);
+                if fields.len() > max {
+                    fields.drain(0..(fields.len() - max));
+                }
                 fields
             },
             age: new_branch.age + 1,

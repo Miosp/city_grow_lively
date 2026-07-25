@@ -953,76 +953,64 @@ impl Renderer {
             self.mark_dirty(op_dirty_region(op));
         }
 
-        // Group operations by color and type to minimize brush switches
-        use std::collections::HashMap;
-        #[derive(Hash, Eq, PartialEq)]
-        struct DrawKey {
-            color_key: u32,
-            is_fill: bool,
-            thickness_bits: u32,
+        #[inline]
+        fn key_for(op: &DrawOperation) -> u64 {
+            let (color_key, is_fill) = match op {
+                DrawOperation::Line { color, .. }
+                | DrawOperation::Rect { color, .. }
+                | DrawOperation::Polyline { color, .. } => (Renderer::color_to_key(color), false),
+                DrawOperation::FilledRect { color, .. } => (Renderer::color_to_key(color), true),
+            };
+            ((color_key as u64) << 1) | (is_fill as u64)
         }
 
-        let mut grouped: HashMap<DrawKey, Vec<&DrawOperation>> = HashMap::new();
+        let mut keyed: Vec<(u64, &DrawOperation)> =
+            operations.iter().map(|op| (key_for(op), op)).collect();
+        keyed.sort_unstable_by_key(|&(k, _)| k);
 
-        for op in operations {
-            let (color_key, is_fill, thickness) = match op {
-                DrawOperation::Line {
-                    color, thickness, ..
-                } => (Self::color_to_key(color), false, *thickness),
-                DrawOperation::Rect {
-                    color, thickness, ..
-                } => (Self::color_to_key(color), false, *thickness),
-                DrawOperation::FilledRect { color, .. } => (Self::color_to_key(color), true, 0.0),
-                DrawOperation::Polyline {
-                    color, thickness, ..
-                } => (Self::color_to_key(color), false, *thickness),
-            };
-
-            let key = DrawKey {
-                color_key,
-                is_fill,
-                thickness_bits: thickness.to_bits(),
-            };
-            grouped.entry(key).or_default().push(op);
-        }
-
-        // Process each color/type group - use direct drawing (no geometry creation overhead)
-        for (key, ops) in grouped {
-            let color = Self::key_to_color(key.color_key);
+        let mut i = 0;
+        while i < keyed.len() {
+            let key = keyed[i].0;
+            let color_key = (key >> 1) as u32;
+            let is_fill = (key & 1) != 0;
+            let color = Self::key_to_color(color_key);
             let brush = self.get_solid_brush(&color)?;
 
             unsafe {
-                if key.is_fill {
-                    // Draw filled rectangles directly
-                    for op in ops {
-                        if let DrawOperation::FilledRect { rect, .. } = op {
+                if is_fill {
+                    while i < keyed.len() && keyed[i].0 == key {
+                        if let DrawOperation::FilledRect { rect, .. } = keyed[i].1 {
                             self.d2d_context.FillRectangle(rect, &brush);
                         }
+                        i += 1;
                     }
                 } else {
-                    // Draw stroked shapes directly
-                    let thickness = f32::from_bits(key.thickness_bits);
-                    for op in ops {
-                        match op {
-                            DrawOperation::Line { start, end, .. } => {
+                    while i < keyed.len() && keyed[i].0 == key {
+                        match keyed[i].1 {
+                            DrawOperation::Line {
+                                start, end, thickness, ..
+                            } => {
                                 self.d2d_context.DrawLine(
                                     *start,
                                     *end,
                                     &brush,
-                                    thickness,
+                                    *thickness,
                                     &self.flat_cap_stroke_style,
                                 );
                             }
-                            DrawOperation::Rect { rect, .. } => {
+                            DrawOperation::Rect {
+                                rect, thickness, ..
+                            } => {
                                 self.d2d_context.DrawRectangle(
                                     rect,
                                     &brush,
-                                    thickness,
+                                    *thickness,
                                     &self.flat_cap_stroke_style,
                                 );
                             }
-                            DrawOperation::Polyline { points, .. } => {
-                                // For polylines, we need a geometry (but don't group it)
+                            DrawOperation::Polyline {
+                                points, thickness, ..
+                            } => {
                                 if points.len() >= 2 {
                                     let path = self.d2d_factory.CreatePathGeometry()?;
                                     let sink = path.Open()?;
@@ -1034,13 +1022,14 @@ impl Renderer {
                                     self.d2d_context.DrawGeometry(
                                         &path,
                                         &brush,
-                                        thickness,
+                                        *thickness,
                                         &self.flat_cap_stroke_style,
                                     );
                                 }
                             }
-                            _ => {}
+                            DrawOperation::FilledRect { .. } => {}
                         }
+                        i += 1;
                     }
                 }
             }
