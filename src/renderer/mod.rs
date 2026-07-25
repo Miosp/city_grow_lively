@@ -949,6 +949,8 @@ impl Renderer {
             return Ok(());
         }
 
+        profile_zone!("draw_batch");
+
         for op in operations {
             self.mark_dirty(op_dirty_region(op));
         }

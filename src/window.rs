@@ -12,7 +12,6 @@ use windows::{
 };
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("CityGrowWindow");
-const DEFAULT_TIMER_ID: usize = 1;
 const DEFAULT_WINDOW_WIDTH: u32 = 1280;
 const DEFAULT_WINDOW_HEIGHT: u32 = 720;
 
@@ -38,8 +37,6 @@ pub struct WindowConfig {
     pub width: Option<u32>,
     #[builder(default = None)]
     pub height: Option<u32>,
-    #[builder(default = 60)]
-    pub target_framerate: u32,
 }
 
 /// Trait for handling window events
@@ -63,12 +60,6 @@ fn handle_paint<H: WindowHandler>(handler: &mut H, hwnd: HWND) -> LRESULT {
         let _ = ValidateRect(Some(hwnd), None);
     }
     handler.on_paint(hwnd);
-    LRESULT(0)
-}
-
-/// Handle WM_TIMER message
-fn handle_timer<H: WindowHandler>(handler: &mut H, hwnd: HWND) -> LRESULT {
-    handler.on_timer(hwnd);
     LRESULT(0)
 }
 
@@ -177,14 +168,6 @@ impl Window {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
 
-            // Start frame timer
-            SetTimer(
-                Some(hwnd),
-                DEFAULT_TIMER_ID,
-                framerate_to_interval_ms(config.target_framerate),
-                None,
-            );
-
             // Trigger initial resize for non-fullscreen mode
             // For fullscreen/Lively mode, wait for Lively to resize the window
             if !config.fullscreen {
@@ -210,15 +193,23 @@ impl Window {
         self.hwnd
     }
 
-    /// Run the message loop
-    pub fn run_message_loop() -> Result<()> {
+    pub fn run<H: WindowHandler>(self) -> Result<()> {
         unsafe {
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            loop {
+                let handler_ptr =
+                    GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut H;
+                if !handler_ptr.is_null() {
+                    (*handler_ptr).on_timer(self.hwnd);
+                }
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if msg.message == WM_QUIT {
+                        return Ok(());
+                    }
+                }
             }
-            Ok(())
         }
     }
 
@@ -255,15 +246,10 @@ impl Window {
 
         match msg {
             WM_PAINT => handle_paint(handler, hwnd),
-            WM_TIMER => handle_timer(handler, hwnd),
             WM_SIZE => handle_size(handler, hwnd, lparam),
             WM_DESTROY => handle_destroy(handler, handler_ptr),
             WM_CLOSE => handle_close(hwnd),
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
-}
-
-const fn framerate_to_interval_ms(fps: u32) -> u32 {
-    if fps == 0 { u32::MAX } else { 1000 / fps }
 }

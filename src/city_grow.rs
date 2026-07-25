@@ -954,6 +954,7 @@ impl Scene for CityGrowScene {
     }
 
     fn render(&mut self, renderer: &mut Renderer, _delta_time: f32) -> Result<()> {
+        profile_zone!("scene_render");
         // Clear background to black only once at start
         if self.needs_initial_clear {
             renderer.clear(D2D1_COLOR_F::black());
@@ -973,6 +974,7 @@ impl Scene for CityGrowScene {
 
         // Generate events for this frame
         let events = {
+            profile_zone!("events");
             let mut events = self.process_branching();
             events.extend(self.process_stepping());
             events
@@ -983,33 +985,39 @@ impl Scene for CityGrowScene {
         let mut non_main_operations = Vec::new();
         let mut main_operations = Vec::new();
 
-        for event in events {
-            let (branch_id, operations) = self.event_to_draw_operations(&event);
+        {
+            profile_zone!("to_ops");
+            for event in events {
+                let (branch_id, operations) = self.event_to_draw_operations(&event);
 
-            // Store in history for reverse animation
-            let branch_history = self
-                .painter_state
-                .draw_history
-                .entry(branch_id)
-                .or_default();
-            branch_history.extend(operations.iter().cloned());
+                // Store in history for reverse animation
+                let branch_history = self
+                    .painter_state
+                    .draw_history
+                    .entry(branch_id)
+                    .or_default();
+                branch_history.extend(operations.iter().cloned());
 
-            // Separate by main/non-main for layering
-            if self.painter_state.main_branches.contains(&branch_id) {
-                main_operations.extend(operations);
-            } else {
-                non_main_operations.extend(operations);
+                // Separate by main/non-main for layering
+                if self.painter_state.main_branches.contains(&branch_id) {
+                    main_operations.extend(operations);
+                } else {
+                    non_main_operations.extend(operations);
+                }
             }
         }
 
         // Batch draw non-main branches first (background)
-        if !non_main_operations.is_empty() {
-            renderer.draw_batch(&non_main_operations)?;
-        }
+        {
+            profile_zone!("draw");
+            if !non_main_operations.is_empty() {
+                renderer.draw_batch(&non_main_operations)?;
+            }
 
-        // Batch draw main branches last (foreground - on top)
-        if !main_operations.is_empty() {
-            renderer.draw_batch(&main_operations)?;
+            // Batch draw main branches last (foreground - on top)
+            if !main_operations.is_empty() {
+                renderer.draw_batch(&main_operations)?;
+            }
         }
 
         // Check if all branches are exhausted

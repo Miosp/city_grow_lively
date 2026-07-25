@@ -15,6 +15,8 @@ use windows::Win32::UI::HiDpi::{
 use crate::config::CityGrowConfig;
 use crate::{city_grow::CityGrowScene, window::WindowConfigBuilder};
 
+#[macro_use]
+mod profiling;
 mod app;
 mod city_grow;
 mod config;
@@ -22,6 +24,11 @@ mod ext;
 mod renderer;
 mod scene;
 mod window;
+
+#[cfg(feature = "profiling")]
+#[global_allocator]
+static GLOBAL: tracy_client::ProfiledAllocator<std::alloc::System> =
+    tracy_client::ProfiledAllocator::new(std::alloc::System, 100);
 
 fn initialize_logging(level: tracing::Level, log_dir: &Path) -> WorkerGuard {
     let file_appender = tracing_appender::rolling::never(log_dir, "city_grow.log");
@@ -45,6 +52,9 @@ fn initialize_logging(level: tracing::Level, log_dir: &Path) -> WorkerGuard {
 }
 
 fn main() -> Result<()> {
+    // Tracy client must be running before any profile_zone!/span! is hit.
+    let _tracy = profiling::init();
+
     let app_dir = current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -72,23 +82,18 @@ fn main() -> Result<()> {
         config.app.default_height,
         config.scene,
     ); // Initial size, will be updated on first resize
-    let app = App::new(
-        scene,
-        config.app.framerate,
-        config.app.dirty_rect_optimization,
-    );
-    let _window = Window::create(
+    let app = App::new(scene, config.app.framerate, config.app.dirty_rect_optimization);
+    let window = Window::create(
         WindowConfigBuilder::default()
             .title("City Grow".to_string())
             .fullscreen(true) // Borderless fullscreen for Lively wallpaper
-            .target_framerate(config.app.framerate)
             .build()?,
         app,
     )
     .context("Failed to create window")?;
 
     debug!("Entering message loop");
-    let result = Window::run_message_loop().context("Message loop failed");
+    let result = window.run::<App<CityGrowScene>>().context("Message loop failed");
     info!("Exiting");
 
     drop(_guard); // Keep guard alive by explicitly dropping it at the end
