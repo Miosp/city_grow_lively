@@ -43,12 +43,13 @@ use windows::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
-                DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+                DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
-                IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-                IDXGISwapChain2,
+                IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGISurface,
+                IDXGISwapChain1, IDXGISwapChain2,
             },
         },
         System::Threading::WaitForSingleObjectEx,
@@ -66,77 +67,82 @@ pub mod draw_operation;
 /// which is why dirty-region tracking keeps one pending region per buffer.
 const SWAP_BUFFER_COUNT: usize = 2;
 
-/// The region of the render target that changed during a frame.
-///
-/// Used to copy and present only what actually changed instead of the whole screen.
-/// Coordinates are in pixels and may extend slightly past primitive edges to cover stroke width.
+/// Maximum dirty rectangles tracked per region. When exceeded, the nearest pair
+/// is coalesced into their bounding box, bounding present/copy overhead while
+/// keeping coverage far tighter than a single full-screen bounding box.
+const MAX_DIRTY_RECTS: usize = 8;
+
 #[derive(Clone, Copy)]
 enum DirtyRegion {
     Empty,
     Full,
-    Rect { l: f32, t: f32, r: f32, b: f32 },
+    Rects { n: usize, rects: [RECT; MAX_DIRTY_RECTS] },
 }
 
 impl DirtyRegion {
+    fn from_rect(r: RECT) -> Self {
+        let mut rects = [RECT::default(); MAX_DIRTY_RECTS];
+        rects[0] = r;
+        DirtyRegion::Rects { n: 1, rects }
+    }
+
+    /// Combine two dirty regions. Incoming rects are appended; on overflow each is
+    /// merged into the existing rect whose area grows the least (greedy coalescing),
+    /// so coverage stays a tight superset of the truly-changed pixels.
     fn union(self, other: DirtyRegion) -> DirtyRegion {
         use DirtyRegion::*;
         match (self, other) {
             (Full, _) | (_, Full) => Full,
             (Empty, x) | (x, Empty) => x,
-            (Rect { l, t, r, b }, Rect { l: l2, t: t2, r: r2, b: b2 }) => Rect {
-                l: l.min(l2),
-                t: t.min(t2),
-                r: r.max(r2),
-                b: b.max(b2),
-            },
+            (
+                Rects {
+                    n: mut n1,
+                    rects: mut r1,
+                },
+                Rects { n: n2, rects: r2 },
+            ) => {
+                for i in 0..n2 {
+                    let incoming = r2[i];
+                    if n1 < MAX_DIRTY_RECTS {
+                        r1[n1] = incoming;
+                        n1 += 1;
+                    } else {
+                        let mut best = 0usize;
+                        let mut best_growth = i64::MAX;
+                        for j in 0..n1 {
+                            let growth =
+                                rect_area(merge_rects(r1[j], incoming)) - rect_area(r1[j]);
+                            if growth < best_growth {
+                                best_growth = growth;
+                                best = j;
+                            }
+                        }
+                        r1[best] = merge_rects(r1[best], incoming);
+                    }
+                }
+                Rects { n: n1, rects: r1 }
+            }
         }
     }
 }
 
-/// Bounding region a single draw operation touches, padded for stroke width.
-fn op_dirty_region(op: &DrawOperation) -> DirtyRegion {
-    let bounds = |l: f32, t: f32, r: f32, b: f32, thickness: f32| {
-        let margin = thickness * 0.5 + 1.0;
-        DirtyRegion::Rect {
-            l: l.min(r) - margin,
-            t: t.min(b) - margin,
-            r: l.max(r) + margin,
-            b: t.max(b) + margin,
-        }
-    };
-    match op {
-        DrawOperation::Line {
-            start,
-            end,
-            thickness,
-            ..
-        } => bounds(start.X, start.Y, end.X, end.Y, *thickness),
-        DrawOperation::Rect {
-            rect, thickness, ..
-        } => bounds(rect.left, rect.top, rect.right, rect.bottom, *thickness),
-        DrawOperation::FilledRect { rect, .. } => {
-            bounds(rect.left, rect.top, rect.right, rect.bottom, 0.0)
-        }
-        DrawOperation::Polyline {
-            points, thickness, ..
-        } => {
-            if points.is_empty() {
-                return DirtyRegion::Empty;
-            }
-            let mut l = points[0].X;
-            let mut t = points[0].Y;
-            let mut r = points[0].X;
-            let mut b = points[0].Y;
-            for p in points {
-                l = l.min(p.X);
-                t = t.min(p.Y);
-                r = r.max(p.X);
-                b = b.max(p.Y);
-            }
-            bounds(l, t, r, b, *thickness)
-        }
+fn merge_rects(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
     }
 }
+
+fn rect_area(r: RECT) -> i64 {
+    let w = (r.right as i64 - r.left as i64).max(0);
+    let h = (r.bottom as i64 - r.top as i64).max(0);
+    w * h
+}
+
+#[cfg(feature = "profiling")]
+use windows::Win32::Graphics::Direct3D11::ID3D11Query;
 
 /// Low-level rendering backend using Direct2D + DirectComposition
 #[allow(dead_code)]
@@ -187,6 +193,31 @@ pub struct Renderer {
     // Metadata
     width: u32,
     height: u32,
+
+    #[cfg(feature = "profiling")]
+    gpu_disjoint: RefCell<Option<ID3D11Query>>,
+    #[cfg(feature = "profiling")]
+    gpu_ts_start: RefCell<Option<ID3D11Query>>,
+    #[cfg(feature = "profiling")]
+    gpu_ts_end: RefCell<Option<ID3D11Query>>,
+    #[cfg(feature = "profiling")]
+    gpu_ms_accum: Cell<f64>,
+    #[cfg(feature = "profiling")]
+    gpu_sample_count: Cell<u32>,
+    #[cfg(feature = "profiling")]
+    gpu_frame_counter: Cell<u32>,
+    #[cfg(feature = "profiling")]
+    gpu_getdata_err: Cell<u32>,
+    #[cfg(feature = "profiling")]
+    gpu_disjoint_true: Cell<u32>,
+    #[cfg(feature = "profiling")]
+    gpu_ts_fail: Cell<u32>,
+    #[cfg(feature = "profiling")]
+    gpu_last_freq: Cell<u64>,
+    #[cfg(feature = "profiling")]
+    gpu_last_start: Cell<u64>,
+    #[cfg(feature = "profiling")]
+    gpu_last_end: Cell<u64>,
 }
 
 #[allow(dead_code)]
@@ -477,6 +508,30 @@ impl Renderer {
                 write_index: Cell::new(0),
                 width,
                 height,
+                #[cfg(feature = "profiling")]
+                gpu_disjoint: RefCell::new(None),
+                #[cfg(feature = "profiling")]
+                gpu_ts_start: RefCell::new(None),
+                #[cfg(feature = "profiling")]
+                gpu_ts_end: RefCell::new(None),
+                #[cfg(feature = "profiling")]
+                gpu_ms_accum: Cell::new(0.0),
+                #[cfg(feature = "profiling")]
+                gpu_sample_count: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_frame_counter: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_getdata_err: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_disjoint_true: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_ts_fail: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_last_freq: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_last_start: Cell::new(0),
+                #[cfg(feature = "profiling")]
+                gpu_last_end: Cell::new(0),
             })
         }
     }
@@ -529,17 +584,94 @@ impl Renderer {
     /// Expand the current frame's dirty region to cover a stroked/filled primitive.
     fn mark_dirty_bounds(&self, l: f32, t: f32, r: f32, b: f32, thickness: f32) {
         let margin = thickness * 0.5 + 1.0;
-        self.mark_dirty(DirtyRegion::Rect {
-            l: l.min(r) - margin,
-            t: t.min(b) - margin,
-            r: l.max(r) + margin,
-            b: t.max(b) + margin,
-        });
+        self.mark_dirty(self.dirty_rect(
+            l.min(r) - margin,
+            t.min(b) - margin,
+            l.max(r) + margin,
+            t.max(b) + margin,
+        ));
+    }
+
+    /// Quantize a floating-point rectangle to a clamped integer dirty rect.
+    fn dirty_rect(&self, l: f32, t: f32, r: f32, b: f32) -> DirtyRegion {
+        let left = (l.max(0.0).floor() as i32).clamp(0, self.width as i32);
+        let top = (t.max(0.0).floor() as i32).clamp(0, self.height as i32);
+        let right = (r.min(self.width as f32).ceil() as i32).clamp(0, self.width as i32);
+        let bottom = (b.min(self.height as f32).ceil() as i32).clamp(0, self.height as i32);
+        DirtyRegion::from_rect(RECT { left, top, right, bottom })
+    }
+
+    /// Bounding region a single draw operation touches, padded for stroke width.
+    fn op_dirty_region(&self, op: &DrawOperation) -> DirtyRegion {
+        let (l, t, r, b, thickness) = match op {
+            DrawOperation::Line {
+                start,
+                end,
+                thickness,
+                ..
+            } => (start.X, start.Y, end.X, end.Y, *thickness),
+            DrawOperation::Rect {
+                rect, thickness, ..
+            } => (rect.left, rect.top, rect.right, rect.bottom, *thickness),
+            DrawOperation::FilledRect { rect, .. } => {
+                (rect.left, rect.top, rect.right, rect.bottom, 0.0)
+            }
+            DrawOperation::Polyline {
+                points, thickness, ..
+            } => {
+                if points.is_empty() {
+                    return DirtyRegion::Empty;
+                }
+                let mut l = points[0].X;
+                let mut t = points[0].Y;
+                let mut r = points[0].X;
+                let mut b = points[0].Y;
+                for p in points {
+                    l = l.min(p.X);
+                    t = t.min(p.Y);
+                    r = r.max(p.X);
+                    b = b.max(p.Y);
+                }
+                (l, t, r, b, *thickness)
+            }
+        };
+        let margin = thickness * 0.5 + 1.0;
+        self.dirty_rect(
+            l.min(r) - margin,
+            t.min(b) - margin,
+            l.max(r) + margin,
+            t.max(b) + margin,
+        )
+    }
+
+    /// Copy one dirty rect from the intermediate bitmap to the swap-chain back buffer.
+    fn copy_rect(&self, rect: RECT) {
+        unsafe {
+            let src_box = D3D11_BOX {
+                left: rect.left as u32,
+                top: rect.top as u32,
+                front: 0,
+                right: rect.right as u32,
+                bottom: rect.bottom as u32,
+                back: 1,
+            };
+            self.d3d_context.CopySubresourceRegion(
+                &self.swap_chain_texture,
+                0,
+                rect.left as u32,
+                rect.top as u32,
+                0,
+                self.intermediate_texture.as_ref().unwrap(),
+                0,
+                Some(&src_box as *const D3D11_BOX),
+            );
+        }
     }
 
     /// Clear the render target with a color
     pub fn clear(&self, color: D2D1_COLOR_F) {
         self.mark_dirty(DirtyRegion::Full);
+        self.brush_cache.borrow_mut().clear();
         unsafe {
             self.d2d_context.Clear(Some(&color));
         }
@@ -658,27 +790,6 @@ impl Renderer {
         }
     }
 
-    /// Clamp a dirty region to the render target and convert to an integer rectangle.
-    /// Returns None when the whole buffer should be refreshed (full region, empty, or degenerate).
-    fn clamp_region(&self, region: DirtyRegion) -> Option<RECT> {
-        let DirtyRegion::Rect { l, t, r, b } = region else {
-            return None;
-        };
-        let left = l.max(0.0).floor() as i32;
-        let top = t.max(0.0).floor() as i32;
-        let right = r.min(self.width as f32).ceil() as i32;
-        let bottom = b.min(self.height as f32).ceil() as i32;
-        if right <= left || bottom <= top {
-            return None;
-        }
-        Some(RECT {
-            left,
-            top,
-            right,
-            bottom,
-        })
-    }
-
     /// Present the whole frame to screen.
     fn present_full(&self) -> Result<()> {
         let present_hr = unsafe { self.swap_chain.Present(self.sync_interval, DXGI_PRESENT(0)) };
@@ -728,6 +839,7 @@ impl Renderer {
 
     /// End a rendering frame and present to screen
     pub fn end_draw(&self) -> Result<()> {
+        self.gpu_probe_start();
         // Finish drawing to intermediate bitmap
         unsafe {
             self.d2d_context
@@ -737,6 +849,7 @@ impl Renderer {
 
         // Direct-to-swap-chain rendering: nothing to copy, present the whole frame.
         if !self.is_incremental() {
+            self.gpu_probe_end();
             return self.present_full();
         }
 
@@ -750,6 +863,7 @@ impl Renderer {
         // Escape hatch: copy and present the whole frame (use if partial updates show artifacts).
         if !self.dirty_rect_enabled {
             self.copy_full();
+            self.gpu_probe_end();
             return self.present_full();
         }
 
@@ -767,36 +881,191 @@ impl Renderer {
         };
         self.write_index.set((idx + 1) % SWAP_BUFFER_COUNT);
 
-        match self.clamp_region(region) {
-            None => {
-                self.copy_full();
+        let result = match region {
+            DirtyRegion::Empty => {
+                self.gpu_probe_end();
                 self.present_full()
             }
-            Some(rect) => {
-                unsafe {
-                    let src_box = D3D11_BOX {
-                        left: rect.left as u32,
-                        top: rect.top as u32,
-                        front: 0,
-                        right: rect.right as u32,
-                        bottom: rect.bottom as u32,
-                        back: 1,
-                    };
-                    self.d3d_context.CopySubresourceRegion(
-                        &self.swap_chain_texture,
-                        0,
-                        rect.left as u32,
-                        rect.top as u32,
-                        0,
-                        self.intermediate_texture.as_ref().unwrap(),
-                        0,
-                        Some(&src_box as *const D3D11_BOX),
-                    );
+            DirtyRegion::Full => {
+                self.copy_full();
+                self.gpu_probe_end();
+                self.present_full()
+            }
+            DirtyRegion::Rects { n, rects } => {
+                let mut out: [RECT; MAX_DIRTY_RECTS] = [RECT::default(); MAX_DIRTY_RECTS];
+                let mut k = 0usize;
+                for i in 0..n {
+                    let r = rects[i];
+                    if r.right > r.left && r.bottom > r.top {
+                        out[k] = r;
+                        k += 1;
+                    }
                 }
-                self.present_dirty(&[rect])
+                for i in 0..k {
+                    self.copy_rect(out[i]);
+                }
+                self.gpu_probe_end();
+                if k == 0 {
+                    self.present_full()
+                } else {
+                    self.present_dirty(&out[..k])
+                }
+            }
+        };
+        result
+    }
+
+    #[cfg(feature = "profiling")]
+    fn gpu_probe_start(&self) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
+            D3D11_QUERY_TIMESTAMP_DISJOINT,
+        };
+        unsafe {
+            if self.gpu_disjoint.borrow().is_none() {
+                let mut q = None;
+                let _ = self.d3d_device.CreateQuery(
+                    &D3D11_QUERY_DESC {
+                        Query: D3D11_QUERY_TIMESTAMP_DISJOINT,
+                        MiscFlags: 0,
+                    },
+                    Some(&mut q as *mut Option<ID3D11Query>),
+                );
+                *self.gpu_disjoint.borrow_mut() = q;
+                let mut q = None;
+                let _ = self.d3d_device.CreateQuery(
+                    &D3D11_QUERY_DESC {
+                        Query: D3D11_QUERY_TIMESTAMP,
+                        MiscFlags: 0,
+                    },
+                    Some(&mut q as *mut Option<ID3D11Query>),
+                );
+                *self.gpu_ts_start.borrow_mut() = q;
+                let mut q = None;
+                let _ = self.d3d_device.CreateQuery(
+                    &D3D11_QUERY_DESC {
+                        Query: D3D11_QUERY_TIMESTAMP,
+                        MiscFlags: 0,
+                    },
+                    Some(&mut q as *mut Option<ID3D11Query>),
+                );
+                *self.gpu_ts_end.borrow_mut() = q;
+                info!(
+                    "GPU query create: disjoint={} ts_start={} ts_end={}",
+                    self.gpu_disjoint.borrow().is_some(),
+                    self.gpu_ts_start.borrow().is_some(),
+                    self.gpu_ts_end.borrow().is_some()
+                );
+            }
+
+            let dj_ref = self.gpu_disjoint.borrow();
+            let ts_s_ref = self.gpu_ts_start.borrow();
+            let ts_e_ref = self.gpu_ts_end.borrow();
+
+            let fc = self.gpu_frame_counter.get() + 1;
+            self.gpu_frame_counter.set(fc);
+
+            if let (Some(dj), Some(ts_s), Some(ts_e)) =
+                (dj_ref.as_ref(), ts_s_ref.as_ref(), ts_e_ref.as_ref())
+            {
+                let mut dj_buf = [0u8; 16];
+                if self
+                    .d3d_context
+                    .GetData(dj, Some(dj_buf.as_mut_ptr() as *mut _), 16, 0)
+                    .is_ok()
+                {
+                    let dj_val = std::ptr::read_unaligned(
+                        dj_buf.as_ptr() as *const D3D11_QUERY_DATA_TIMESTAMP_DISJOINT,
+                    );
+                    if dj_val.Disjoint.as_bool() {
+                        self.gpu_disjoint_true.set(self.gpu_disjoint_true.get() + 1);
+                    } else {
+                        let mut s_buf = [0u8; 8];
+                        let mut e_buf = [0u8; 8];
+                        if self
+                            .d3d_context
+                            .GetData(ts_s, Some(s_buf.as_mut_ptr() as *mut _), 8, 0)
+                            .is_ok()
+                            && self
+                                .d3d_context
+                                .GetData(ts_e, Some(e_buf.as_mut_ptr() as *mut _), 8, 0)
+                                .is_ok()
+                        {
+                            let start = u64::from_ne_bytes(s_buf);
+                            let end = u64::from_ne_bytes(e_buf);
+                            let freq = dj_val.Frequency as f64;
+                            self.gpu_last_freq.set(dj_val.Frequency);
+                            self.gpu_last_start.set(start);
+                            self.gpu_last_end.set(end);
+                            if freq > 0.0 && end >= start {
+                                let ms = (end - start) as f64 / freq * 1000.0;
+                                self.gpu_ms_accum.set(self.gpu_ms_accum.get() + ms);
+                                self.gpu_sample_count.set(self.gpu_sample_count.get() + 1);
+                            }
+                        } else {
+                            self.gpu_ts_fail.set(self.gpu_ts_fail.get() + 1);
+                        }
+                    }
+                } else {
+                    self.gpu_getdata_err.set(self.gpu_getdata_err.get() + 1);
+                }
+            }
+
+            if fc >= 60 {
+                let samples = self.gpu_sample_count.get();
+                let avg = if samples > 0 {
+                    self.gpu_ms_accum.get() / samples as f64
+                } else {
+                    0.0
+                };
+                info!(
+                    "GPU end_draw over {} frames: valid_samples={} avg_ms={} getdata_err={} disjoint_true={} ts_fail={} last_freq={} last_start={} last_end={}",
+                    fc,
+                    samples,
+                    if samples > 0 { format!("{:.3}", avg) } else { String::from("n/a") },
+                    self.gpu_getdata_err.get(),
+                    self.gpu_disjoint_true.get(),
+                    self.gpu_ts_fail.get(),
+                    self.gpu_last_freq.get(),
+                    self.gpu_last_start.get(),
+                    self.gpu_last_end.get()
+                );
+                self.gpu_frame_counter.set(0);
+                self.gpu_ms_accum.set(0.0);
+                self.gpu_sample_count.set(0);
+                self.gpu_getdata_err.set(0);
+                self.gpu_disjoint_true.set(0);
+                self.gpu_ts_fail.set(0);
+            }
+
+            if let Some(dj) = dj_ref.as_ref() {
+                self.d3d_context.Begin(dj);
+            }
+            if let Some(ts) = ts_s_ref.as_ref() {
+                self.d3d_context.End(ts);
             }
         }
     }
+
+    #[cfg(feature = "profiling")]
+    fn gpu_probe_end(&self) {
+        unsafe {
+            if let Some(ts) = self.gpu_ts_end.borrow().as_ref() {
+                self.d3d_context.End(ts);
+            }
+            if let Some(dj) = self.gpu_disjoint.borrow().as_ref() {
+                self.d3d_context.End(dj);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "profiling"))]
+    #[inline]
+    fn gpu_probe_start(&self) {}
+
+    #[cfg(not(feature = "profiling"))]
+    #[inline]
+    fn gpu_probe_end(&self) {}
 
     /// Create a command list from operations (for caching/replay)
     /// This must be called OUTSIDE of a BeginDraw/EndDraw pair
@@ -899,7 +1168,7 @@ impl Renderer {
         color: &D2D1_COLOR_F,
         thickness: f32,
     ) -> Result<()> {
-        self.mark_dirty(op_dirty_region(&DrawOperation::Polyline {
+        self.mark_dirty(self.op_dirty_region(&DrawOperation::Polyline {
             points: points.to_vec(),
             color: *color,
             thickness,
@@ -952,7 +1221,7 @@ impl Renderer {
         profile_zone!("draw_batch");
 
         for op in operations {
-            self.mark_dirty(op_dirty_region(op));
+            self.mark_dirty(self.op_dirty_region(op));
         }
 
         #[inline]

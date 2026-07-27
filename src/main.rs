@@ -5,9 +5,17 @@ use std::{env::current_exe, path::PathBuf};
 
 use anyhow::{Context, Result};
 use app::App;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use window::Window;
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE, D3DKMTSetProcessSchedulingPriorityClass,
+};
+use windows::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass, SetProcessInformation,
+    PROCESS_INFORMATION_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -51,6 +59,45 @@ fn initialize_logging(level: tracing::Level, log_dir: &Path) -> WorkerGuard {
     guard
 }
 
+fn enable_low_power_mode() {
+    unsafe {
+        // Process priority class: BELOW_NORMAL. Task Manager's "Efficiency mode"
+        // indicator combines low priority + EcoQoS power throttling; setting only
+        // EcoQoS leaves the indicator off even though the throttle is active.
+        match SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) {
+            Ok(()) => info!("Process priority set to BELOW_NORMAL"),
+            Err(e) => warn!("SetPriorityClass(BELOW_NORMAL) FAILED: {:?}", e),
+        }
+        // EcoQoS / Efficiency Mode: tell Windows this process tolerates reduced
+        // clock and E-core placement (Task Manager "Efficiency Mode" equivalent).
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        match SetProcessInformation(
+            GetCurrentProcess(),
+            // PROCESS_INFORMATION_CLASS::ProcessPowerThrottling == 4 (not generated as a named const in windows 0.62).
+            PROCESS_INFORMATION_CLASS(4),
+            &state as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        ) {
+            Ok(()) => info!("EcoQoS (Efficiency Mode) request accepted"),
+            Err(e) => warn!("EcoQoS (Efficiency Mode) request FAILED: {:?}", e),
+        }
+        // IDLE GPU scheduling priority: the WDDM scheduler runs our GPU commands
+        // only on spare cycles so the GPU can stay in a lower power state.
+        let gpu = D3DKMTSetProcessSchedulingPriorityClass(
+            GetCurrentProcess(),
+            D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
+        );
+        info!(
+            "D3DKMT GPU IDLE scheduling priority returned NTSTATUS: {:?}",
+            gpu
+        );
+    }
+}
+
 fn main() -> Result<()> {
     // Tracy client must be running before any profile_zone!/span! is hit.
     let _tracy = profiling::init();
@@ -76,6 +123,7 @@ fn main() -> Result<()> {
 
     let _guard = initialize_logging(config.app.log_level.into(), &app_dir);
     info!("Starting City Grow animation");
+    enable_low_power_mode();
 
     let scene = CityGrowScene::with_config(
         config.app.default_width,

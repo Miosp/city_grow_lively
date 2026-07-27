@@ -11,6 +11,7 @@ pub struct App<S: Scene> {
     last_frame_time: Instant,
     next_frame_time: Instant,
     frame_duration: Duration,
+    use_timer_pacer: bool,
     frame_count: u32,
     window_shown: bool,
     dirty_rect_optimization: bool,
@@ -29,6 +30,7 @@ impl<S: Scene> App<S> {
             } else {
                 Duration::from_secs_f64(1.0 / framerate as f64)
             },
+            use_timer_pacer: (1..=30).contains(&framerate),
             frame_count: 0,
             window_shown: false,
             dirty_rect_optimization,
@@ -118,14 +120,38 @@ impl<S: Scene> WindowHandler for App<S> {
             return;
         }
 
-        let now = Instant::now();
-        let advance = now >= self.next_frame_time;
-        if advance {
-            self.next_frame_time = now + self.frame_duration;
-        }
-
-        if let Err(e) = self.render_frame(advance) {
-            error!("Render error: {:?}", e);
+        if self.use_timer_pacer {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+            };
+            let now = Instant::now();
+            if now < self.next_frame_time {
+                let remaining_ms = self
+                    .next_frame_time
+                    .duration_since(now)
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32
+                    + 1;
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(None, remaining_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            }
+            let now = Instant::now();
+            if now >= self.next_frame_time {
+                self.next_frame_time = now + self.frame_duration;
+                if let Err(e) = self.render_frame(true) {
+                    error!("Render error: {:?}", e);
+                }
+            }
+        } else {
+            let now = Instant::now();
+            let advance = now >= self.next_frame_time;
+            if advance {
+                self.next_frame_time = now + self.frame_duration;
+            }
+            if let Err(e) = self.render_frame(advance) {
+                error!("Render error: {:?}", e);
+            }
         }
     }
 
